@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Export New Relic APM application -> infrastructure relationships to CSV.
+"""Export New Relic service -> infrastructure relationships to CSV.
+
+Covers APM applications and OpenTelemetry services. Every service gets at least one
+row. The status column says whether infrastructure was found.
 
 Uses the New Relic entity relationship graph (HOSTS edges) through NerdGraph.
 This is the same source the APM "Infrastructure" panel uses. It covers hosts,
@@ -11,7 +14,7 @@ Environment:
   NEW_RELIC_API_KEY       Required. A New Relic User API key.
   NEW_RELIC_REGION        Optional. US (default) or EU.
   NEW_RELIC_ENTITY_QUERY  Optional. An entitySearch query that replaces the default
-                          "domain='APM' AND type='APPLICATION' AND reporting='true'".
+                          "(domain='APM' AND type='APPLICATION') OR (domain='EXT' AND type='SERVICE')".
 """
 import csv, json, os, sys, urllib.request
 
@@ -23,8 +26,10 @@ URLS = {"US": "https://api.newrelic.com/graphql", "EU": "https://api.eu.newrelic
 if REGION not in URLS:
     sys.exit(f"Error: NEW_RELIC_REGION must be US or EU, not {REGION!r}.")
 URL = URLS[REGION]
-ENTITY_QUERY = os.environ.get("NEW_RELIC_ENTITY_QUERY") or "domain='APM' AND type='APPLICATION' AND reporting='true'"
+ENTITY_QUERY = os.environ.get("NEW_RELIC_ENTITY_QUERY") or \
+    "(domain='APM' AND type='APPLICATION') OR (domain='EXT' AND type='SERVICE')"
 BATCH = 25  # entities(guids:) max per call
+TYPE_NAMES = {("APM", "APPLICATION"): "APM", ("EXT", "SERVICE"): "OTEL"}
 
 
 def gql(query, variables=None):
@@ -36,9 +41,9 @@ def gql(query, variables=None):
     return body["data"]["actor"]
 
 
-def apm_apps():
+def services():
     q = """query($q:String!,$c:String){actor{entitySearch(query:$q){
-             results(cursor:$c){nextCursor entities{guid name accountId account{name}}}}}}"""
+             results(cursor:$c){nextCursor entities{guid name type domain reporting accountId account{name}}}}}}"""
     cursor = None
     while True:
         res = gql(q, {"q": ENTITY_QUERY, "c": cursor})["entitySearch"]["results"]
@@ -48,22 +53,40 @@ def apm_apps():
             return
 
 
-REL_Q = """query($g:[EntityGuid]!){actor{entities(guids:$g){guid
-  relatedEntities(filter:{direction:INBOUND relationshipTypes:{include:[HOSTS]}}){results{
-  source{guid entity{name type domain accountId}}}}}}}"""
+REL = """relatedEntities(cursor:$c filter:{direction:INBOUND relationshipTypes:{include:[HOSTS]}}){
+  nextCursor results{source{guid entity{name type domain accountId}}}}"""
+REL_Q = "query($g:[EntityGuid]!,$c:String){actor{entities(guids:$g){guid " + REL + "}}}"
 
-apps = {a["guid"]: a for a in apm_apps()}
-guids = list(apps)
+
+def related(ent):
+    """Yield every HOSTS relationship of one entity. Follow nextCursor past the first page."""
+    page = ent.get("relatedEntities") or {}
+    while True:
+        yield from page.get("results") or []
+        if not page.get("nextCursor"):
+            return
+        page = gql(REL_Q, {"g": [ent["guid"]], "c": page["nextCursor"]})["entities"][0]["relatedEntities"] or {}
+
+
+svcs = {s["guid"]: s for s in services()}
+guids = list(svcs)
 out = csv.writer(sys.stdout)
-out.writerow(["app_name", "app_guid", "app_account_id", "app_account_name",
-              "infra_type", "infra_domain", "infra_name", "infra_guid", "infra_account_id"])
+out.writerow(["service_name", "service_guid", "service_type", "service_reporting", "service_account_id",
+              "service_account_name", "status", "infra_type", "infra_domain", "infra_name", "infra_guid",
+              "infra_account_id"])
 for i in range(0, len(guids), BATCH):
     for ent in gql(REL_Q, {"g": guids[i:i + BATCH]})["entities"]:
-        app = apps[ent["guid"]]
-        # ponytail: first page of relatedEntities only (no cursor loop); add one if an app has >100 hosts
-        for r in (ent.get("relatedEntities") or {}).get("results", []):
+        s = svcs[ent["guid"]]
+        reporting = str(bool(s.get("reporting"))).lower()
+        base = [s["name"], s["guid"], TYPE_NAMES.get((s["domain"], s["type"]), f"{s['domain']}/{s['type']}"),
+                reporting, s["accountId"], (s.get("account") or {}).get("name")]
+        rows = 0
+        for r in related(ent):
             infra = r["source"]["entity"]
-            if not infra:  # ponytail: skip edges to deleted/unknown entities
+            if not infra:  # edge to a deleted or unknown entity
                 continue
-            out.writerow([app["name"], app["guid"], app["accountId"], (app.get("account") or {}).get("name"),
-                          infra["type"], infra["domain"], infra["name"], r["source"]["guid"], infra.get("accountId")])
+            out.writerow(base + ["infra_found", infra["type"], infra["domain"], infra["name"],
+                                 r["source"]["guid"], infra.get("accountId")])
+            rows += 1
+        if not rows:
+            out.writerow(base + ["no_infra_detected" if reporting == "true" else "not_reporting"] + [""] * 5)

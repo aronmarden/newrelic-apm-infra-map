@@ -1,15 +1,17 @@
 # newrelic-apm-infra-map
 
-Export New Relic APM application to infrastructure relationships to CSV.
+Export New Relic service to infrastructure relationships to CSV.
 
-The script finds each APM application in your New Relic organisation. It then lists the infrastructure entities that host each application. These entities include hosts, VMs, ECS containers and Kubernetes containers. The output is one CSV row for each application and infrastructure pair. You can load the CSV into a CMDB or an asset tool.
+The script finds each APM application and each OpenTelemetry service in your New Relic organisation. It then lists the infrastructure entities that host each service. These entities include hosts, VMs, ECS containers and Kubernetes containers or pods. The output is a CSV file. You can load the CSV into a CMDB or an asset tool.
+
+Every service gets at least one row. The script does not drop a service that has no infrastructure. The `status` column shows what the script found.
 
 ## How it works
 
-1. The script runs an `entitySearch` NerdGraph query for APM applications. The default query is `domain='APM' AND type='APPLICATION' AND reporting='true'`.
-2. The script sends the application GUIDs to `actor.entities(guids:)`. Each call contains up to 25 GUIDs.
-3. For each application, the script reads `relatedEntities`. The filter uses the relationship type `HOSTS` and the direction `INBOUND`.
-4. The script writes one CSV row for each related infrastructure entity to standard output.
+1. The script runs an `entitySearch` NerdGraph query. The default query selects APM applications (`domain='APM' AND type='APPLICATION'`) and OpenTelemetry services (`domain='EXT' AND type='SERVICE'`). The query does not filter on `reporting`.
+2. The script sends the service GUIDs to `actor.entities(guids:)`. Each call contains up to 25 GUIDs.
+3. For each service, the script reads `relatedEntities`. The filter uses the relationship type `HOSTS` and the direction `INBOUND`. If the result has a `nextCursor`, the script reads the next page until no page remains.
+4. The script writes one CSV row for each related infrastructure entity. If a service has no related infrastructure entity, the script writes one row with empty infrastructure columns.
 
 The relationship graph is the same source that the APM Infrastructure panel uses. It covers more infrastructure types than a Kubernetes-only query.
 
@@ -39,27 +41,27 @@ US region (default):
 
 ```sh
 export NEW_RELIC_API_KEY="<your user key>"
-python3 apm_infra_map.py > apm_infra.csv
+python3 apm_infra_map.py > service_infra.csv
 ```
 
 EU region:
 
 ```sh
-NEW_RELIC_REGION=EU python3 apm_infra_map.py > apm_infra.csv
+NEW_RELIC_REGION=EU python3 apm_infra_map.py > service_infra.csv
 ```
 
 One account only:
 
 ```sh
-NEW_RELIC_ENTITY_QUERY="domain='APM' AND type='APPLICATION' AND reporting='true' AND accountId=1234567" \
-  python3 apm_infra_map.py > apm_infra.csv
+NEW_RELIC_ENTITY_QUERY="((domain='APM' AND type='APPLICATION') OR (domain='EXT' AND type='SERVICE')) AND accountId=1234567" \
+  python3 apm_infra_map.py > service_infra.csv
 ```
 
 One tag only:
 
 ```sh
-NEW_RELIC_ENTITY_QUERY="domain='APM' AND type='APPLICATION' AND reporting='true' AND tags.team='payments'" \
-  python3 apm_infra_map.py > apm_infra.csv
+NEW_RELIC_ENTITY_QUERY="((domain='APM' AND type='APPLICATION') OR (domain='EXT' AND type='SERVICE')) AND tags.team='payments'" \
+  python3 apm_infra_map.py > service_infra.csv
 ```
 
 ### Environment variables
@@ -68,21 +70,34 @@ NEW_RELIC_ENTITY_QUERY="domain='APM' AND type='APPLICATION' AND reporting='true'
 |---|---|---|
 | `NEW_RELIC_API_KEY` | Yes | A New Relic User API key. |
 | `NEW_RELIC_REGION` | No | `US` (default) uses `https://api.newrelic.com/graphql`. `EU` uses `https://api.eu.newrelic.com/graphql`. |
-| `NEW_RELIC_ENTITY_QUERY` | No | An `entitySearch` query. It replaces the default query. Use it to limit the export to one account or tag. |
+| `NEW_RELIC_ENTITY_QUERY` | No | An `entitySearch` query. It replaces the default query. Use it to limit the export to one account or tag. Keep the `domain` and `type` terms in your query. |
 
 ## Output columns
 
 | Column | Description |
 |---|---|
-| `app_name` | Name of the APM application. |
-| `app_guid` | Entity GUID of the APM application. |
-| `app_account_id` | ID of the account that owns the application. |
-| `app_account_name` | Name of the account that owns the application. |
-| `infra_type` | Entity type of the infrastructure, for example `HOST` or `CONTAINER`. |
-| `infra_domain` | Entity domain of the infrastructure. See the table below. |
-| `infra_name` | Name of the infrastructure entity. |
-| `infra_guid` | Entity GUID of the infrastructure entity. |
-| `infra_account_id` | ID of the account that owns the infrastructure entity. |
+| `service_name` | Name of the service. |
+| `service_guid` | Entity GUID of the service. |
+| `service_type` | `APM` for an APM application. `OTEL` for an OpenTelemetry service. Other entity types show as `domain/type`. |
+| `service_reporting` | `true` if the service reports data now. Otherwise `false`. This is the `reporting` field of the entity. |
+| `service_account_id` | ID of the account that owns the service. |
+| `service_account_name` | Name of the account that owns the service. |
+| `status` | The result for this row. See the table below. |
+| `infra_type` | Entity type of the infrastructure, for example `HOST`, `CONTAINER` or `KUBERNETES_POD`. Empty if `status` is not `infra_found`. |
+| `infra_domain` | Entity domain of the infrastructure. Empty if `status` is not `infra_found`. |
+| `infra_name` | Name of the infrastructure entity. Empty if `status` is not `infra_found`. |
+| `infra_guid` | Entity GUID of the infrastructure entity. Empty if `status` is not `infra_found`. |
+| `infra_account_id` | ID of the account that owns the infrastructure entity. Empty if `status` is not `infra_found`. |
+
+### status values
+
+| Value | Meaning |
+|---|---|
+| `infra_found` | The service has a related infrastructure entity. The script writes one row for each entity. |
+| `no_infra_detected` | The service reports data. The service has no `HOSTS` relationship. The infrastructure columns are empty. |
+| `not_reporting` | The service does not report data now. The service has no `HOSTS` relationship. The infrastructure columns are empty. |
+
+A service that does not report data can still have the status `infra_found`. Use `service_reporting` to see if the service reports data.
 
 ### infra_domain values
 
@@ -93,9 +108,9 @@ NEW_RELIC_ENTITY_QUERY="domain='APM' AND type='APPLICATION' AND reporting='true'
 
 ## Known limits
 
-- The script reads the first page of `relatedEntities` for each application only. An application with more than 100 related entities loses the extra rows.
-- The script skips relationships to entities that New Relic deleted or cannot resolve.
-- The script reads applications that have `reporting='true'` only, unless you change the entity query.
+- The script reads the `HOSTS` relationship only. An OpenTelemetry service gets infrastructure rows only when New Relic links it to a host, container or pod with this relationship.
+- The script skips relationships to entities that New Relic deleted or cannot resolve. If a service has only such relationships, it gets one row with a `no_infra_detected` or `not_reporting` status.
+- The OpenTelemetry scope is `domain='EXT' AND type='SERVICE'`. This scope matches the OpenTelemetry services in the "APM & Services" list. It can also include other external services. To select only services with the OpenTelemetry tag, add `AND tags.instrumentation.provider='opentelemetry'` to `NEW_RELIC_ENTITY_QUERY`.
 - A value in `infra_domain` other than the two above can appear. New Relic can add domains.
 
 ## Troubleshooting
@@ -114,9 +129,8 @@ NEW_RELIC_ENTITY_QUERY="domain='APM' AND type='APPLICATION' AND reporting='true'
 
 ### The CSV has a header and no rows
 
-1. Make sure that the applications report data now.
-2. Check your `NEW_RELIC_ENTITY_QUERY`. A wrong filter can match no application.
-3. Look at the APM Infrastructure panel for one application. If the panel shows no hosts, the relationship graph has no data for it.
+1. Check your `NEW_RELIC_ENTITY_QUERY`. A wrong filter can match no service.
+2. Make sure that the key can read the accounts that own the services.
 
 ## Licence
 
